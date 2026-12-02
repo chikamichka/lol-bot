@@ -212,16 +212,30 @@ function getSkinSplashFallbackUrl(championKey, skinNum) {
     return `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${championKey}_${skinNum}.jpg`;
 }
 
+// Display URLs (used by Discord embeds). cdn.communitydragon.org resolves the
+// skin path itself, so it keeps working even if raw file paths change.
 function getSkinSplashUrl(championKey, skinNum) {
-    const ids = getSkinId(championKey, skinNum);
-    if (!ids) return getSkinSplashFallbackUrl(championKey, skinNum);
-    return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-splashes/${ids.numericKey}/${ids.skinId}.jpg`;
+    const numericKey = championData?.[championKey]?.key;
+    if (!numericKey) return getSkinSplashFallbackUrl(championKey, skinNum);
+    return `https://cdn.communitydragon.org/latest/champion/${numericKey}/splash-art/skin/${skinNum}`;
 }
 
 function getSkinCenteredUrl(championKey, skinNum) {
+    const numericKey = championData?.[championKey]?.key;
+    if (!numericKey) return getSkinSplashFallbackUrl(championKey, skinNum);
+    return `https://cdn.communitydragon.org/latest/champion/${numericKey}/splash-art/centered/skin/${skinNum}`;
+}
+
+// Every source the bot downloads from (server-side) for the guessing games, in order
+function getSkinImageSources(championKey, skinNum) {
+    const sources = [];
     const ids = getSkinId(championKey, skinNum);
-    if (!ids) return getSkinSplashFallbackUrl(championKey, skinNum);
-    return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-tiles/${ids.numericKey}/${ids.skinId}.jpg`;
+    if (ids) {
+        sources.push(`https://cdn.communitydragon.org/latest/champion/${ids.numericKey}/splash-art/skin/${skinNum}`);
+        sources.push(`https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-splashes/${ids.numericKey}/${ids.skinId}.jpg`);
+    }
+    sources.push(getSkinSplashFallbackUrl(championKey, skinNum));
+    return sources;
 }
 
 function getChampionPrice(championId) {
@@ -325,7 +339,7 @@ async function fetchImageBuffer(urls) {
 
 async function processImage(imageUrl, mode, difficulty, pixelate = false, fallbackUrl = null) {
     try {
-        const buffer = await fetchImageBuffer([imageUrl, fallbackUrl]);
+        const buffer = await fetchImageBuffer([].concat(imageUrl, fallbackUrl || []));
         if (!buffer) return null;
         const image = await Canvas.loadImage(buffer);
         
@@ -361,8 +375,8 @@ async function processImage(imageUrl, mode, difficulty, pixelate = false, fallba
 }
 
 async function getRandomContent(mode, difficulty, pixelate = false) {
-    const randomChamp = championList[Math.floor(Math.random() * championList.length)];
-    const champDetails = await getChampionDetails(randomChamp);
+    let randomChamp = championList[Math.floor(Math.random() * championList.length)];
+    let champDetails = await getChampionDetails(randomChamp);
     if (!champDetails) return null;
     
     let imageUrl, contentType, abilityKey, abilityName, processedImage = null;
@@ -383,16 +397,28 @@ async function getRandomContent(mode, difficulty, pixelate = false) {
         if (pixelate) processedImage = await processImage(imageUrl, mode, difficulty, pixelate);
         contentType = abilityKey;
     } else if (mode === 'splash') {
-        imageUrl = getSkinSplashUrl(randomChamp, 0);
-        processedImage = await processImage(imageUrl, mode, difficulty, pixelate, getSkinSplashFallbackUrl(randomChamp, 0));
+        const sources = getSkinImageSources(randomChamp, 0);
+        imageUrl = sources[0];
+        processedImage = await processImage(sources, mode, difficulty, pixelate);
     } else if (mode === 'skin') {
-        const skins = champDetails.skins.filter(s => s.num !== 0);
-        let skinNum = 0;
-        if (skins.length > 0) {
-            skinNum = skins[Math.floor(Math.random() * skins.length)].num;
+        // Some skin images aren't available on every CDN (especially new ones),
+        // so if one fails we simply roll a different champion/skin.
+        const MAX_ATTEMPTS = 8;
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            if (attempt > 0) {
+                randomChamp = championList[Math.floor(Math.random() * championList.length)];
+                champDetails = await getChampionDetails(randomChamp);
+                if (!champDetails) continue;
+            }
+            const skins = champDetails.skins.filter(s => s.num !== 0);
+            const skinNum = skins.length > 0 ? skins[Math.floor(Math.random() * skins.length)].num : 0;
+            const sources = getSkinImageSources(randomChamp, skinNum);
+            imageUrl = sources[0];
+            processedImage = await processImage(sources, mode, difficulty, pixelate);
+            if (processedImage) break;
+            console.warn(`⚠️ Skin attempt ${attempt + 1}/${MAX_ATTEMPTS} failed for ${randomChamp} #${skinNum}, retrying...`);
         }
-        imageUrl = getSkinSplashUrl(randomChamp, skinNum);
-        processedImage = await processImage(imageUrl, mode, difficulty, pixelate, getSkinSplashFallbackUrl(randomChamp, skinNum));
+        if (!champDetails) return null;
     }
     
     return {
