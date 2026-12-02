@@ -198,15 +198,30 @@ function getChampionIconUrl(championKey) {
     return `${DD_BASE}/img/champion/${championKey}.png`;
 }
 
+// --- SKIN IMAGE URLS (FIXED) ---
+// Community Dragon identifies champions by their numeric key (e.g. Ahri = 103)
+// and skins by (numericKey * 1000 + skinNum), e.g. Ahri's base skin = 103000.
+function getSkinId(championKey, skinNum) {
+    const numericKey = championData?.[championKey]?.key;
+    if (!numericKey) return null;
+    return { numericKey, skinId: parseInt(numericKey, 10) * 1000 + Number(skinNum) };
+}
+
+// Backup source (Data Dragon splash, works fine for server-side downloads)
+function getSkinSplashFallbackUrl(championKey, skinNum) {
+    return `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${championKey}_${skinNum}.jpg`;
+}
+
 function getSkinSplashUrl(championKey, skinNum) {
-    // Community Dragon doesn't block Discord embeds unlike ddragon CDN
-    const key = championKey.toLowerCase();
-    return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-splashes/${key}/${key}-${skinNum}.jpg`;
+    const ids = getSkinId(championKey, skinNum);
+    if (!ids) return getSkinSplashFallbackUrl(championKey, skinNum);
+    return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-splashes/${ids.numericKey}/${ids.skinId}.jpg`;
 }
 
 function getSkinCenteredUrl(championKey, skinNum) {
-    const key = championKey.toLowerCase();
-    return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-tiles/${key}/${key}-${skinNum}.jpg`;
+    const ids = getSkinId(championKey, skinNum);
+    if (!ids) return getSkinSplashFallbackUrl(championKey, skinNum);
+    return `https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/champion-tiles/${ids.numericKey}/${ids.skinId}.jpg`;
 }
 
 function getChampionPrice(championId) {
@@ -295,10 +310,24 @@ function pixelateImage(canvas, ctx, image, pixelSize) {
     ctx.drawImage(tempCanvas, 0, 0, tempCanvas.width, tempCanvas.height, 0, 0, width, height);
 }
 
-async function processImage(imageUrl, mode, difficulty, pixelate = false) {
+// Tries each URL in order, returns the first image buffer that downloads
+async function fetchImageBuffer(urls) {
+    for (const url of urls.filter(Boolean)) {
+        try {
+            const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 10000 });
+            return Buffer.from(res.data);
+        } catch (err) {
+            console.warn(`⚠️ Image fetch failed: ${url} (${err.response?.status || err.message})`);
+        }
+    }
+    return null;
+}
+
+async function processImage(imageUrl, mode, difficulty, pixelate = false, fallbackUrl = null) {
     try {
-        const response = await axios.get(imageUrl, { responseType: 'arraybuffer' });
-        const image = await Canvas.loadImage(Buffer.from(response.data));
+        const buffer = await fetchImageBuffer([imageUrl, fallbackUrl]);
+        if (!buffer) return null;
+        const image = await Canvas.loadImage(buffer);
         
         if (mode === 'splash' || mode === 'skin') {
             const canvas = Canvas.createCanvas(400, 400);
@@ -326,6 +355,7 @@ async function processImage(imageUrl, mode, difficulty, pixelate = false) {
         }
         return null;
     } catch (error) {
+        console.error('processImage error:', error);
         return null;
     }
 }
@@ -354,16 +384,15 @@ async function getRandomContent(mode, difficulty, pixelate = false) {
         contentType = abilityKey;
     } else if (mode === 'splash') {
         imageUrl = getSkinSplashUrl(randomChamp, 0);
-        processedImage = await processImage(imageUrl, mode, difficulty, pixelate);
+        processedImage = await processImage(imageUrl, mode, difficulty, pixelate, getSkinSplashFallbackUrl(randomChamp, 0));
     } else if (mode === 'skin') {
         const skins = champDetails.skins.filter(s => s.num !== 0);
-        if (skins.length === 0) {
-            imageUrl = getSkinSplashUrl(randomChamp, 0);
-        } else {
-            const randomSkin = skins[Math.floor(Math.random() * skins.length)];
-            imageUrl = getSkinSplashUrl(randomChamp, randomSkin.num);
+        let skinNum = 0;
+        if (skins.length > 0) {
+            skinNum = skins[Math.floor(Math.random() * skins.length)].num;
         }
-        processedImage = await processImage(imageUrl, mode, difficulty, pixelate);
+        imageUrl = getSkinSplashUrl(randomChamp, skinNum);
+        processedImage = await processImage(imageUrl, mode, difficulty, pixelate, getSkinSplashFallbackUrl(randomChamp, skinNum));
     }
     
     return {
@@ -423,6 +452,11 @@ async function startGame(interaction, mode, difficulty, pixelate, elimination = 
     const modeData = GAME_MODES[mode];
     const content = await getRandomContent(mode, difficulty, pixelate);
     if (!content) return interaction.editReply('❌ Failed to load data');
+
+    // Splash/skin images must be cropped; if processing failed, don't leak the full splash
+    if (mode !== 'ability' && !content.processedImage) {
+        return interaction.editReply('❌ Failed to load the image, try again!');
+    }
     
     const points = pixelate ? (difficultyData.basePoints + difficultyData.pixelateBonus) : difficultyData.basePoints;
     
